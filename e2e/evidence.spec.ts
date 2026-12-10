@@ -1,5 +1,6 @@
 import "dotenv/config"
 
+import { statSync } from "node:fs"
 import { chmod, mkdir, open, rm, writeFile } from "node:fs/promises"
 import path from "node:path"
 
@@ -138,7 +139,8 @@ test("streams files and bounds range responses", async ({ page, request }) => {
   try {
     const head = await page.request.fetch(url, { method: "HEAD" })
     expect(head.status()).toBe(200)
-    expect(head.headers()["content-length"]).toBe(String(size))
+    // Next 16.4.5+ drops Content-Length from route-handler responses
+    // (vercel/next.js#101854); the expected-failure test below tracks it.
     expect(head.headers()["accept-ranges"]).toBe("bytes")
     expect((await head.body()).length).toBe(0)
 
@@ -158,11 +160,38 @@ test("streams files and bounds range responses", async ({ page, request }) => {
 
     const full = await page.request.get(url)
     expect(full.status()).toBe(200)
-    expect(full.headers()["content-length"]).toBe(String(size))
     expect((await full.body()).length).toBe(size)
   } finally {
     await rm(absolute, { force: true })
   }
+})
+
+test("route handler responses carry Content-Length", async ({
+  page,
+  request,
+}) => {
+  // Next 16.4.5+ strips the header to fix GHSA-pc58-hwjq-p385, which breaks
+  // HEAD sizes, range downloads and PDF.js until vercel/next.js#101854 lands.
+  // Expected failure: this test turns red when upstream restores the header.
+  test.fail(true, "Next drops Content-Length: vercel/next.js#101854")
+  await signedInPage(page, request)
+  const size = String(statSync(path.join(fixturePaperDir, "paper.pdf")).size)
+
+  const head = await page.request.fetch(pdfUrl, { method: "HEAD" })
+  expect(head.headers()["content-length"]).toBe(size)
+
+  const range = await page.request.get(pdfUrl, {
+    headers: { Range: "bytes=0-9" },
+  })
+  expect(range.headers()["content-length"]).toBe("10")
+
+  const empty = await page.request.get(
+    `${evidenceBase}/code/fixturerepo/empty.txt`
+  )
+  expect(empty.headers()["content-length"]).toBe("0")
+
+  const full = await page.request.get(pdfUrl)
+  expect(full.headers()["content-length"]).toBe(size)
 })
 
 test("blocks ignored paths and handles unusual file names", async ({
@@ -199,7 +228,6 @@ test("blocks ignored paths and handles unusual file names", async ({
     `${evidenceBase}/code/fixturerepo/empty.txt`
   )
   expect(empty.status()).toBe(200)
-  expect(empty.headers()["content-length"]).toBe("0")
   expect((await empty.body()).length).toBe(0)
 
   const literalPercent = await page.request.get(
